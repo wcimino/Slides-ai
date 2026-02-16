@@ -1,0 +1,379 @@
+Você é um engenheiro full-stack sênior. Construa uma v0 (MVP funcional) de um “Google Slides AI Deck Assistant” com FRONTEND em React (Vite) + TypeScript, BACKEND em Node.js + TypeScript + Express, e Postgres Neon para persistência.
+
+OBJETIVO DO MVP
+- Usuário cria manualmente um deck no Google Slides (pode ser um deck vazio ou copiado).
+- Usuário cola o link do Google Slides no app e cadastra metadados do deck: história/contexto, objetivo, tom, audiência.
+- App indexa o deck via Google Slides API: lista de slides, títulos/textos principais, IDs (google_slide_object_id), e gera previews (thumbnails).
+- UX principal: 2 colunas
+  - esquerda: chat/comandos + botões rápidos
+  - direita: lista de slides com preview (thumbnail), status e ações por slide: Propor, Aplicar, Reverter, Travar
+- Fluxo iterativo (modo C): usuário pede “refaz slide 4 mais agressivo”, o sistema gera PROPOSTA (preview textual do que vai mudar) e só aplica no Google Slides quando usuário clicar “Aplicar”.
+- Guardar estado e histórico no Postgres Neon: decks, slides, versões/changes.
+- Ter um “painel de prompts” para editar os prompts dos agentes (salvos no banco), com versionamento e ativação.
+
+STACK / RESTRIÇÕES
+- Frontend: React (Vite) + TypeScript.
+- Backend: Node.js + TypeScript + Express.
+- DB: Postgres Neon via Prisma.
+- UI: TailwindCSS (apenas Tailwind, sem outras libs pesadas).
+- Sem autenticação de usuário na v0 (single-user). Estruturar tabelas com owner_id opcional para evolução.
+- LLM: criar interface plugável de provider. Na v0, usar “MockLLMProvider” que retorna propostas determinísticas (não chamar APIs externas). Deixar preparado para trocar por OpenAI/Anthropic.
+- Google APIs: integrar Google OAuth (3-legged) para editar decks do próprio usuário.
+  - Guardar refresh token no banco (na v0 pode ser em texto simples com TODO de criptografia).
+  - Scopes mínimos necessários:
+    - https://www.googleapis.com/auth/presentations
+    - https://www.googleapis.com/auth/drive.readonly (para thumbnails)
+- IMPORTANTÍSSIMO: o sistema deve funcionar mesmo se thumbnail não estiver disponível (usar fallback com ícone/placeholder).
+
+FUNCIONALIDADES BACKEND (API)
+
+A) Auth Google
+- GET /auth/google
+  - inicia OAuth
+- GET /auth/google/callback
+  - troca code por tokens e salva (single-user -> sempre atualizar a linha única)
+- GET /api/auth/status
+  - retorna { connected: boolean }
+
+B) Decks
+1) POST /api/decks
+input:
+{
+  "googleSlidesUrl": "https://docs.google.com/presentation/d/....",
+  "title": "opcional",
+  "story_context": "texto",
+  "objective": "texto",
+  "audience": "texto",
+  "tone": "texto"
+}
+behavior:
+- extrair presentationId do URL
+- salvar deck no DB
+- indexar de forma síncrona no MVP:
+  - buscar slides via Google Slides API
+  - criar registros em slides com order_index e google_slide_object_id
+  - tentar inferir current_title e texto base do slide (concat de shapes de texto)
+  - preencher status="needs_work" por default
+  - preencher thumbnail_url (ver seção Thumbnails)
+- retornar { deck, slides[] }
+
+2) GET /api/decks
+- lista decks cadastrados (id, title, objective, audience, updated_at)
+
+3) GET /api/decks/:deckId
+- retorna deck + slides ordenados
+- incluir last proposals resumidas por slide (última versão)
+
+4) POST /api/decks/:deckId/index
+- reindexar deck inteiro
+
+C) Slides – Propor / Aplicar / Reverter / Travar
+1) POST /api/decks/:deckId/slides/:slideId/propose
+input:
+{ "instruction": "texto" }
+behavior:
+- bloquear se slide.status = "locked"
+- carregar deck global (story_context/objective/audience/tone)
+- carregar slide atual (intent/key_message/density/composition/must_keep + texto extraído)
+- chamar ProposalEngine que usa o prompt do agente "art_director" ativo + MockLLMProvider
+- ProposalEngine deve montar:
+  spec_before (json)
+  spec_after (json)
+  rationale_short (string)
+  preview (string curta de diff do título e bullets)
+- salvar em slide_versions com applied=false
+- retornar { proposalId, preview, spec_after }
+
+2) POST /api/decks/:deckId/slides/:slideId/apply
+input:
+{ "proposalId": "uuid" }
+behavior:
+- buscar slide_versions
+- aplicar no Google Slides API SOMENTE NESSE SLIDE:
+  - estratégia MVP:
+    - identificar um placeholder de título e um de corpo (se existirem) e atualizar texto
+    - se não existir:
+      - criar textbox para título no topo
+      - criar textbox para bullets abaixo
+  - usar fontes padrão do deck quando possível (se não der, usar uma fonte padrão consistente)
+- marcar versão applied=true e applied_at
+- atualizar slide.current_title, text_digest e status="ok" (ou manter needs_work se preferir)
+- retornar slide atualizado + lista de versões recentes
+
+3) POST /api/decks/:deckId/slides/:slideId/revert
+input:
+{ "toVersionId": "uuid" }
+behavior:
+- pegar spec_before da versão alvo OU a spec_after da versão anterior (definir claramente no código)
+- aplicar no slide via API com mesma lógica do apply
+- registrar um novo slide_versions com command="REVERT ..." e applied=true
+- retornar slide atualizado
+
+4) POST /api/decks/:deckId/slides/:slideId/lock
+input:
+{ "locked": true|false }
+behavior:
+- atualizar slide.status para "locked" ou "needs_work"/"ok" (se desbloquear, manter status anterior em um campo last_status opcional)
+- retornar slide
+
+D) Agents Prompt Panel (CRUD + versionamento)
+- GET /api/agents
+  - listar agentes e versão ativa
+- POST /api/agents (criar)
+- GET /api/agents/:agentKey
+  - retornar agente + versões
+- POST /api/agents/:agentKey/versions
+  input:
+  {
+    "system_prompt": "...",
+    "user_template": "...",
+    "output_schema": {...},
+    "model": "mock",
+    "temperature": 0,
+    "max_tokens": 800
+  }
+  - criar nova versão e setar active_version_id automaticamente
+- POST /api/agents/:agentKey/activate
+  input: { "versionId": "uuid" }
+- Para v0, criar 2 agentes seed no banco:
+  - story_director
+  - art_director
+Com prompts default simples (mas bem estruturados) e output_schema.
+
+THUMBNAILS (PREVIEW)
+- Tentar obter thumbnail via Drive API:
+  - usar drive.files.get(fileId=presentationId, fields="thumbnailLink, webViewLink, name")
+  - salvar thumbnailLink em deck.thumbnail_url
+- Para slides individuais:
+  - na v0, usar o mesmo thumbnail do deck como placeholder OU deixar thumbnail_url null
+  - IMPORTANTE: frontend deve exibir um placeholder visual quando thumbnail_url for null.
+- (Deixar TODO para implementar thumbnails por slide na v0.2)
+
+MODELO DE DADOS (PRISMA / POSTGRES)
+Crie schema.prisma com:
+
+model Deck {
+  id                 String   @id @default(uuid())
+  googlePresentationId String @unique
+  googleSlidesUrl    String
+  title              String?
+  storyContext       String
+  objective          String
+  audience           String
+  tone               String
+  thumbnailUrl       String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  slides             Slide[]
+}
+
+model Slide {
+  id                String   @id @default(uuid())
+  deckId            String
+  deck              Deck     @relation(fields: [deckId], references: [id])
+  googleSlideObjectId String
+  orderIndex        Int
+  currentTitle      String?
+  textDigest        String?
+  thumbnailUrl      String?
+  status            String   @default("needs_work") // ok|needs_work|locked
+  intent            String?
+  keyMessage        String?
+  density           String?
+  composition       String?
+  mustKeep          Json?
+  lastIndexedAt     DateTime?
+  versions          SlideVersion[]
+  @@index([deckId, orderIndex])
+}
+
+model SlideVersion {
+  id            String   @id @default(uuid())
+  slideId       String
+  slide         Slide    @relation(fields: [slideId], references: [id])
+  command       String
+  specBefore    Json
+  specAfter     Json
+  rationaleShort String?
+  preview       String?
+  applied       Boolean  @default(false)
+  appliedAt     DateTime?
+  createdAt     DateTime @default(now())
+  @@index([slideId, createdAt])
+}
+
+model GoogleToken {
+  id          String   @id @default(uuid())
+  accessToken String?
+  refreshToken String?
+  expiryDate  DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Agent {
+  id              String   @id @default(uuid())
+  key             String   @unique // story_director, art_director
+  name            String
+  description     String?
+  activeVersionId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  versions        AgentVersion[]
+}
+
+model AgentVersion {
+  id           String   @id @default(uuid())
+  agentId      String
+  agent        Agent    @relation(fields: [agentId], references: [id])
+  version      Int
+  systemPrompt String
+  userTemplate String
+  outputSchema Json?
+  model        String
+  temperature  Float
+  maxTokens    Int
+  createdAt    DateTime @default(now())
+  @@unique([agentId, version])
+}
+
+SEED
+- Criar script de seed que:
+  - cria Agents story_director e art_director
+  - cria AgentVersion v1 para cada um e ativa
+- Prompts default (simples) devem produzir JSON consistente.
+  - story_director: dado deck meta, retorna thesis + sections + slide intents sugestão (mesmo que no MVP não use muito)
+  - art_director: dado deck meta + slide atual + instruction, retorna spec_after com:
+    {
+      "proposedTitle": "...",
+      "proposedBullets": ["...", "..."],
+      "speakerNotes": "...",
+      "composition": "statement|number_dominant|contrast|pillars|roadmap",
+      "density": "low|medium|high"
+    }
+
+LLM PROVIDER (MOCK)
+- Criar interface:
+  interface LLMProvider { generate(systemPrompt: string, userPrompt: string): Promise<string> }
+- MockLLMProvider:
+  - retorna JSON válido baseado no instruction (ex: se contém “mais agressivo” -> título mais curto, bullets menores)
+  - sempre retornar JSON parseável
+- Validar JSON: parse + (opcional) checar keys esperadas.
+
+GOOGLE SLIDES INTEGRATION
+- Usar googleapis npm package.
+- Funções:
+  - extractPresentationId(url)
+  - getOAuthClientFromDB()
+  - fetchPresentation(presentationId)
+  - indexSlides(presentation) -> retorna array com {googleSlideObjectId, orderIndex, currentTitle, extractedText}
+  - applyTextToSlide(presentationId, googleSlideObjectId, specAfter) -> update requests
+- Aplicação MVP:
+  - Encontrar pageElements com shape.text.textElements para extrair texto
+  - Para update: usar batchUpdate com requests:
+    - replaceAllText (se tiver placeholders) OU
+    - deleteText + insertText no objectId do shape
+  - Se não achar shapes adequados:
+    - createShape textbox para title e body no slide (pageObjectId=googleSlideObjectId)
+    - insertText nesses shapes
+  - Armazenar objectIds criados em mustKeep (ou em campo futuro). No MVP pode ignorar e sempre recriar se necessário, mas prefira reaproveitar.
+
+ENV VARS
+- DATABASE_URL (Neon)
+- GOOGLE_CLIENT_ID
+- GOOGLE_CLIENT_SECRET
+- GOOGLE_REDIRECT_URI (ex: https://<replit-domain>/auth/google/callback)
+- APP_BASE_URL (ex: https://<replit-domain>)
+- SESSION_SECRET (para cookie session)
+
+APP STRUCTURE
+- /server (Node/Express/TS)
+  - src/index.ts
+  - src/routes/*
+  - src/services/google.ts
+  - src/services/proposalEngine.ts
+  - src/services/llmProvider.ts
+  - prisma/*
+- /client (React/Vite/TS)
+  - pages: ConnectDeck, DeckEditor, Agents
+  - components: SlideList, SlideCard, ChatPanel, ProposalModal, AgentEditor
+  - api client: fetch wrappers
+
+FRONTEND – TELAS
+
+1) /connect
+- Se auth não conectado, mostrar botão “Conectar Google” (link para /auth/google).
+- Form:
+  - Google Slides link
+  - story_context (textarea)
+  - objective
+  - audience
+  - tone (dropdown + input)
+- Botão “Conectar e Indexar”
+- Depois de criar, navegar para /decks/:deckId
+
+2) /decks/:deckId (Editor)
+Layout 2 colunas (flex):
+LEFT (Chat)
+- input de comando
+- botão “Propor para slide selecionado”
+- quick action chips (preenche instruction):
+  - “menos texto”
+  - “mais agressivo”
+  - “mais consultoria”
+  - “simplificar”
+- Mostrar propostas recentes e botão “Aplicar”
+RIGHT (Slides)
+- lista com cards:
+  - thumbnail (ou placeholder)
+  - slide number + título
+  - status badge (ok/needs_work/locked)
+  - botões:
+    - Propor (abre modal com instruction)
+    - Aplicar (se houver proposal pendente)
+    - Reverter (abre lista de versões)
+    - Travar/Destravar
+- Ao clicar no slide, ele vira “selectedSlideId”
+- Modal de proposta:
+  - mostra preview do diff (título e bullets)
+  - botões: “Aplicar” e “Cancelar”
+- Modal de versões:
+  - lista slide_versions com createdAt, command, applied, botão “Reverter para esta”
+
+3) /agents
+- Lista de agentes (story_director, art_director)
+- Ao clicar: editor com:
+  - system_prompt textarea
+  - user_template textarea
+  - output_schema (json textarea)
+  - model/temperature/max_tokens
+  - botão “Salvar como nova versão”
+  - lista de versões e botão “Ativar”
+
+ROTEAMENTO
+- React Router
+- Navbar simples: Decks | Connect | Agents
+
+QUALIDADE / ERROS
+- Tratar erros de permissão do Google: se token ausente/expirado, pedir reconectar.
+- Validar URL do Google Slides.
+- Em cada resposta, retornar mensagens úteis para o usuário (toast).
+
+ENTREGA
+- Projeto deve subir e rodar no Replit com 2 comandos:
+  - server: npm run dev (ou start)
+  - client: npm run dev
+Preferir monorepo com concurrently para rodar ambos.
+- Incluir README com setup de env vars e instruções de criar credenciais Google OAuth (sem links, apenas passos).
+
+IMPORTANTE
+- Não inclua nenhum ponto e vírgula em strings de SQL (evitar); com Prisma isso não deve aparecer.
+- Priorizar funcionalidade e fluxo “Propor → Aplicar”.
+- Não inventar chamadas externas de LLM; use mock provider.
+- O MVP deve conseguir:
+  - conectar Google
+  - cadastrar deck
+  - listar slides
+  - propor alteração para um slide
+  - aplicar alteração no Google Slides
+  - editar prompts no painel e gerar nova proposta com prompt atualizado
